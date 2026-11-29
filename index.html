@@ -667,7 +667,7 @@ function relayStart(g){
   if (typeof mqtt === "undefined" || !window.crypto || !crypto.subtle) return;
   for (const url of BROKERS) {
     let cl;
-    try { cl = mqtt.connect(url, { clientId: "bb_" + ME + "_" + rid(6), clean: true, reconnectPeriod: 3000, connectTimeout: 10000, keepalive: 30 }); }
+    try { cl = mqtt.connect(url, { clientId: "bb_" + ME + "_" + rid(6), clean: true, reconnectPeriod: 3000, connectTimeout: 10000, keepalive: 30, queueQoSZero: false }); }
     catch { continue; }
     cl.on("connect", () => {
       if (!alive(g)) return;
@@ -778,14 +778,27 @@ function onData(d, c){
 function validMsg(m){ return m && typeof m.id === "string" && typeof m.text === "string" && typeof m.from === "string" && typeof m.ts === "number"; }
 /* Ordering: each device's clock can be a little off, so messages are placed by
    when they reached THIS screen (k, in this device's time), not the sender's clock. */
-const clockOff = store.get("bb-off", {});
+const clockOff = {}; // learned fresh each time the app opens; an old saved value could be wrong
+// Network delay only ever makes a message look later, so the smallest recent value is the
+// closest to the real clock difference. A late, held-back message can no longer push it off.
+const clockSamples = {};
 function noteClock(who, theirNow){
-  const est = Date.now() - theirNow, prev = clockOff[who];
-  clockOff[who] = (typeof prev !== "number" || Math.abs(est - prev) > 5000) ? est : Math.round(prev * 0.8 + est * 0.2);
+  const est = Date.now() - theirNow;
+  const arr = clockSamples[who] || (clockSamples[who] = []);
+  arr.push(est); if (arr.length > 30) arr.shift();
+  clockOff[who] = Math.min(...arr);
   if (Date.now() - (noteClock.saved || 0) > 30000) { noteClock.saved = Date.now(); store.set("bb-off", clockOff); }
 }
-function sortKey(m){ return m.from === ME ? m.ts : m.ts + (clockOff[m.from] || 0); }
-function fixKeys(list){ for (const m of list) if (typeof m.k !== "number") m.k = sortKey(m); return list; }
+// A message can never have reached this screen in the future.
+function sortKey(m){ return Math.min(Date.now(), m.from === ME ? m.ts : m.ts + (clockOff[m.from] || 0)); }
+function fixKeys(list){
+  const now = Date.now();
+  for (const m of list) {
+    if (typeof m.k !== "number") m.k = sortKey(m);
+    else if (m.k > now) m.k = Math.min(m.ts, now); // repair times saved in the future by the old bug
+  }
+  return list;
+}
 /* hearts: m.h = { personId: [1 or 0, time set on that person's device] }; newest wins */
 function cleanHearts(h){
   const out = {};

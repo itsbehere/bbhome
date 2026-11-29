@@ -1,6 +1,6 @@
 // BB Home update helper: always asks the site for the newest version (skipping the browser's 10-minute cache),
 // uses the saved copy only when offline, and refreshes open BB Home windows when a new version is installed.
-const CACHE = "bbhome-v13";
+const CACHE = "bbhome-v14";
 const SHELL = ["./", "./index.html", "./manifest.webmanifest", "./icon-192.png", "./icon-512.png", "./icon-maskable-512.png", "./apple-touch-icon.png", "./favicon-32.png", "./emojis.json"];
 self.addEventListener("install", e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: "no-cache" })))).then(() => self.skipWaiting()));
