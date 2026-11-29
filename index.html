@@ -416,6 +416,40 @@ $("#newStudy").onclick = () => { location.hash = "s-" + HOUSE; };
 const NAMES = ["Büs", "Boris"];
 let MYNAME = store.get("bb-name", null);
 const partnerName = () => MYNAME === "Boris" ? "Büs" : "Boris";
+/* Who wrote what: messages carry the id of the DEVICE that sent them. To keep "mine" correct after
+   changing phone or computer, each device id is tied to a name (Büs / Boris).
+   idNames: deviceId -> [name, 1 if that device said it itself, 0 if worked out from the history] */
+const idNames = store.get("bb-ids", {});
+function setId(id, name, sure){
+  if (typeof id !== "string" || id === ME || !NAMES.includes(name)) return false;
+  sure = sure ? 1 : 0;
+  const cur = idNames[id];
+  if (cur && (cur[1] > sure || cur[0] === name || (cur[1] === 0 && sure === 0))) return false;
+  idNames[id] = [name, sure]; return true;
+}
+function nameOfId(id){ if (id === ME) return MYNAME; const v = idNames[id]; return v ? v[0] : null; }
+function isMine(m){ return m.from === ME || (!!MYNAME && nameOfId(m.from) === MYNAME); }
+function knownIds(){ const o = { ...idNames }; if (MYNAME) o[ME] = [MYNAME, 1]; return o; }
+function learnIds(map){
+  if (!map || typeof map !== "object") return;
+  let ch = false;
+  for (const [id, v] of Object.entries(map)) if (Array.isArray(v) && setId(id, v[0], v[1])) ch = true;
+  if (ch) { store.set("bb-ids", idNames); if (S && S.rendered) renderMsgs(); }
+}
+// a device that was here while another id was writing knows that id was the other person.
+// A new device (no messages of its own from that time) does not guess.
+function inferIds(){
+  if (!S || !MYNAME) return;
+  let myFirst = Infinity; const last = new Map();
+  for (const m of S.msgs) {
+    if (m.from === ME) { if (m.ts < myFirst) myFirst = m.ts; continue; }
+    if (!idNames[m.from]) last.set(m.from, Math.max(last.get(m.from) || 0, m.ts));
+  }
+  if (myFirst === Infinity) return;
+  let ch = false;
+  for (const [id, t] of last) if (t >= myFirst && setId(id, partnerName(), 0)) ch = true;
+  if (ch) store.set("bb-ids", idNames);
+}
 function paintNames(){
   $("#meName").textContent = (MYNAME || "") + " 🎀";
   $("#meName").hidden = !MYNAME;
@@ -470,6 +504,7 @@ function enterRoom(type, id){
   setupMenu();
   S.chat.input.addEventListener("blur", () => sendTyping(false));
   paintNames();
+  inferIds();
   renderMsgs();
   // heartbeat: notice dead connections quickly and reconnect
   const g0 = S.gen;
@@ -582,7 +617,7 @@ function setupConn(c, g){
     c._seen = Date.now();
     S.p2pFails = 0;
     S.conns.set(c.peer, c);
-    c.send({ t: "sync", msgs: syncList(), n: S.msgs.length, dels: myDeletedIds(), timer: S.type === "s" ? timerSnapshot() : null, host: S.isHost });
+    c.send({ t: "sync", me: ME, ids: knownIds(), msgs: syncList(), n: S.msgs.length, dels: myDeletedIds(), timer: S.type === "s" ? timerSnapshot() : null, host: S.isHost });
     updatePresence();
     if (S.local) callPeer(c.peer);
   });
@@ -680,7 +715,7 @@ function onRelay(d){
   if (isNew || d.t === "hello") {
     if (Date.now() - S.relay.helloAt > 3000) {
       S.relay.helloAt = Date.now();
-      relaySend({ t: "sync", msgs: syncList(), n: S.msgs.length, dels: myDeletedIds(), timer: S.type === "s" ? timerSnapshot() : null, host: false });
+      relaySend({ t: "sync", ids: knownIds(), msgs: syncList(), n: S.msgs.length, dels: myDeletedIds(), timer: S.type === "s" ? timerSnapshot() : null, host: false });
     }
     if (d.t === "hello") return;
   }
@@ -701,20 +736,21 @@ function onData(d, c){
   if (d.t === "ping") return;
   if (d.t === "bye") { if (c) { try { c.close(); } catch {} c._dead && c._dead(); } return; }
   if (d.t === "sync") {
+    learnIds(d.ids);
     if (Array.isArray(d.dels) && typeof d.me === "string") for (const id of d.dels.slice(0, 3000)) {
       const m = typeof id === "string" && msgById(id);
-      if (m && !m.del && m.from === d.me) applyDelete(m);
+      if (m && !m.del && (m.from === d.me || (!!nameOfId(m.from) && nameOfId(m.from) === nameOfId(d.me)))) applyDelete(m);
     }
-    if (Array.isArray(d.msgs)) { mergeMsgs(d.msgs); const ids = d.msgs.filter(m => validMsg(m) && m.from !== ME).map(m => m.id); if (ids.length) broadcast({ t: "ack", ids }); }
+    if (Array.isArray(d.msgs)) { mergeMsgs(d.msgs); const ids = d.msgs.filter(m => validMsg(m) && !isMine(m)).map(m => m.id); if (ids.length) broadcast({ t: "ack", ids }); }
     if (d.timer && S.type === "s") applyTimer(d.timer, d.host);
     if (typeof d.n === "number" && d.n - S.msgs.length > 5 && Date.now() - (S.askedAllAt || 0) > 60000) { S.askedAllAt = Date.now(); broadcast({ t: "needall" }); }
   } else if (d.t === "msg" && d.m) {
     showTyping(false);
     broadcast({ t: "ack", ids: [d.m.id] });
-    if (mergeMsgs([d.m], true) && d.m.from !== ME) ding();
+    if (mergeMsgs([d.m], true) && !isMine(d.m)) ding();
   } else if (d.t === "del" && typeof d.id === "string") {
     const m = S.byId ? S.byId.get(d.id) : S.msgs.find(x => x.id === d.id);
-    if (m && !m.del && m.from === d.me) applyDelete(m); // only the writer can delete
+    if (m && !m.del && (m.from === d.me || (!!nameOfId(m.from) && nameOfId(m.from) === nameOfId(d.me)))) applyDelete(m); // only the writer can delete
   } else if (d.t === "heart" && typeof d.id === "string" && typeof d.who === "string") {
     const m = S.msgs.find(x => x.id === d.id);
     if (m && mergeHearts(m, { [d.who]: d.v })) {
@@ -768,7 +804,7 @@ function cleanReply(r){
   if (!r || typeof r !== "object" || typeof r.id !== "string" || typeof r.text !== "string" || typeof r.from !== "string") return null;
   return { id: r.id.slice(0, 80), text: r.text.slice(0, 140), from: r.from.slice(0, 40) };
 }
-function myDeletedIds(){ return S.msgs.filter(m => m.del && m.from === ME).map(m => m.id).slice(-3000); }
+function myDeletedIds(){ return S.msgs.filter(m => m.del && isMine(m)).map(m => m.id).slice(-3000); }
 function wireMsg({ id, text, from, ts, h, r, del }){
   if (del) return { id, text: "", from, ts, del: 1 };
   const o = { id, text, from, ts }; if (h) o.h = h; if (r) o.r = r; return o;
@@ -803,6 +839,7 @@ function mergeMsgs(list, live){
     S.msgs.push(nm); byId.set(m.id, nm); fresh.push(nm);
   }
   if (!fresh.length) { if (touched.length) { scheduleSave(); touched.forEach(patchMsg); } return false; }
+  if (fresh.some(m => m.from !== ME && !idNames[m.from])) inferIds();
   const before = S.msgs.length - fresh.length;
   S.msgs.sort((a, b) => (a.k - b.k) || (a.ts - b.ts));
   if (S.msgs.length > 10000) { S.msgs = S.msgs.slice(-10000); S.byId = null; }
@@ -959,7 +996,7 @@ function applyDelete(m){
 }
 function deleteForAll(id){
   const m = msgById(id);
-  if (!m || m.del || m.from !== ME) return;
+  if (!m || m.del || !isMine(m)) return;
   applyDelete(m);
   broadcast({ t: "del", id });
 }
@@ -989,7 +1026,7 @@ function openMenu(el, danger){
     }
     add("🗑️", () => openMenu(msgEl(m.id) || el, true));
   } else {
-    if (m.from === ME && !m.del) add("👥", () => { closeMenu(); deleteForAll(m.id); }, "del");
+    if (isMine(m) && !m.del) add("👥", () => { closeMenu(); deleteForAll(m.id); }, "del");
     add("👤", () => { closeMenu(); deleteForMe(m.id); }, "del");
     add("✖", closeMenu);
   }
@@ -999,7 +1036,7 @@ function openMenu(el, danger){
   const wr = wrap.getBoundingClientRect(), er = el.getBoundingClientRect(), mw = menu.offsetWidth, mh = menu.offsetHeight;
   let top = er.top - wr.top - mh - 8;
   if (top < 4) top = Math.min(er.bottom - wr.top + 8, wr.height - mh - 4);
-  let left = m.from === ME ? er.right - wr.left - mw : er.left - wr.left;
+  let left = isMine(m) ? er.right - wr.left - mw : er.left - wr.left;
   left = Math.max(6, Math.min(left, wr.width - mw - 6));
   menu.style.top = top + "px"; menu.style.left = left + "px";
   try { navigator.vibrate && navigator.vibrate(15); } catch {}
@@ -1102,21 +1139,21 @@ function sendMsg(){
 }
 const fmtTime = ts => { const d = new Date(ts); return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); };
 const PAGE = 400;
-const nameOf = from => from === ME ? (MYNAME || "🎀") : partnerName();
+const nameOf = from => nameOfId(from) || (from === ME ? MYNAME : partnerName()) || "🎀";
 const bigCache = new Map();
 function isBig(t){ let v = bigCache.get(t); if (v === undefined) { v = isBigEmoji(t); if (bigCache.size > 3000) bigCache.clear(); bigCache.set(t, v); } return v; }
 function menuBtn(){ const db = document.createElement("button"); db.type = "button"; db.className = "dbtn"; db.textContent = "⋯"; db.setAttribute("aria-label", "⋯"); return db; }
 function buildMsgEl(m){
   if (m.del) {
     const el = document.createElement("div");
-    el.className = "msg deleted " + (m.from === ME ? "me" : "them"); el.dataset.id = m.id;
+    el.className = "msg deleted " + (isMine(m) ? "me" : "them"); el.dataset.id = m.id;
     el.appendChild(document.createTextNode("🚫"));
     const t = document.createElement("time"); t.textContent = fmtTime(m.k); el.appendChild(t);
     el.appendChild(menuBtn());
     return el;
   }
   const el = document.createElement("div");
-  el.className = "msg " + (m.from === ME ? "me" : "them") + ((!m.r || (msgById(m.r.id) || {}).del) && isBig(m.text) ? " big" : "");
+  el.className = "msg " + (isMine(m) ? "me" : "them") + ((!m.r || (msgById(m.r.id) || {}).del) && isBig(m.text) ? " big" : "");
   el.dataset.id = m.id;
   const orig0 = m.r && msgById(m.r.id);
   if (m.r && !(orig0 && orig0.del)) {
@@ -1126,7 +1163,7 @@ function buildMsgEl(m){
   }
   el.appendChild(document.createTextNode(m.text));
   const t = document.createElement("time"); t.textContent = fmtTime(m.k);
-  if (m.from === ME) { const k = document.createElement("span"); k.className = "tick"; k.textContent = m.ok ? "✓✓" : "✓"; t.appendChild(k); }
+  if (isMine(m)) { const k = document.createElement("span"); k.className = "tick"; k.textContent = m.ok ? "✓✓" : "✓"; t.appendChild(k); }
   el.appendChild(t);
   const hs = m.h ? Object.values(m.h).filter(v => v[0] === 1).length : 0;
   if (hs) { const hb = document.createElement("span"); hb.className = "hearts"; hb.textContent = hs > 1 ? "❤️ 2" : "❤️"; el.appendChild(hb); el.classList.add("hearted"); }
@@ -1147,7 +1184,7 @@ function appendMsgs(list){
   for (const m of list) frag.appendChild(buildMsgEl(m));
   box.appendChild(frag);
   S.showN = (S.showN || PAGE) + list.length;
-  if (atBottom || list.some(m => m.from === ME)) box.scrollTop = box.scrollHeight;
+  if (atBottom || list.some(m => isMine(m))) box.scrollTop = box.scrollHeight;
 }
 function renderMsgs(keepTop){
   const box = S.chat.msgs;
